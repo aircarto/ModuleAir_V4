@@ -142,7 +142,14 @@ static void atmosudSend(const SensorData& d) {
 
   payload += "]}";
 
-  Logger.println("[AtmoSud] POST " + String(ATMOSUD_SERVER_URL));
+  // Jamais le token dans les logs : ils sont lisibles sans authentification
+  // sur la page /logs de l'interface web. On n'affiche que l'URL sans sa query.
+  {
+    String shownUrl = ATMOSUD_SERVER_URL;
+    int q = shownUrl.indexOf('?');
+    if (q >= 0) shownUrl = shownUrl.substring(0, q);
+    Logger.println("[AtmoSud] POST " + shownUrl);
+  }
   Logger.println("[AtmoSud] " + payload);
 
   WiFiClientSecure secClient;

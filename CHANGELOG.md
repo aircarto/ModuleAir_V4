@@ -4,7 +4,17 @@ Toutes les modifications notables du firmware ModuleAir V4 sont documentées ici
 
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versioning [Semantic Versioning](https://semver.org/).
 
-## [0.7.3] - non publiée
+## [0.7.4] - 2026-10-05
+
+### Sécurité
+
+- **Le token uSpot n'apparaît plus dans les logs.** La ligne `[AtmoSud] POST`
+  affichait l'URL complète, token compris, sur le port série ET sur la page
+  `/logs` de l'interface web, lisible sans authentification par tout appareil
+  du même réseau. Seule l'URL sans sa query (`?token=…`) est désormais
+  journalisée. Le token reste nécessaire dans le binaire pour l'envoi.
+
+## [0.7.3] - 2026-10-05
 
 ### Modifié
 
