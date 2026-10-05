@@ -40,7 +40,45 @@ def get_version_from_config_h():
     return None
 
 
+# Garde-fou AtmoSud : un binaire publie en OTA peut etre installe par n'importe
+# quel capteur de la flotte, y compris les cartes stampees AtmoSud. Compile sans
+# secrets.ini, il ne contient pas l'envoi MicroSpot (compile-out silencieux) :
+# chaque capteur AtmoSud qui s'y met a jour cesserait d'alimenter uSpot.
+# Ce message de log n'existe dans le binaire que si ATMOSUD_SERVER_URL a ete
+# injecte (data_sender.cpp, bloc #ifdef) — marqueur sans rien de secret.
+ATMOSUD_MARKER = b"[AtmoSud] POST"
+
+
+def upload_flags(version, device):
+    data = {"version": version, "device": device}
+    if os.environ.get("OTA_FORCE_VERSION"):
+        print("[OTA] ATTENTION : OTA_FORCE_VERSION defini -> version publiee meme si elle n'est pas plus recente")
+        data["force_version"] = "1"
+    if os.environ.get("OTA_ALLOW_NO_ATMOSUD"):
+        data["allow_no_atmosud"] = "1"
+    return data
+
+
+def check_atmosud_compiled_in(firmware_path):
+    """Refuse la publication d'un firmware sans envoi AtmoSud (OTA_ALLOW_NO_ATMOSUD=1 pour forcer)."""
+    with open(firmware_path, "rb") as f:
+        if ATMOSUD_MARKER in f.read():
+            print("[OTA] Garde-fou AtmoSud : envoi MicroSpot present dans le binaire")
+            return
+    if os.environ.get("OTA_ALLOW_NO_ATMOSUD"):
+        print("[OTA] ATTENTION : firmware SANS envoi AtmoSud publie (OTA_ALLOW_NO_ATMOSUD defini)")
+        return
+    print("[OTA] REFUS : ce firmware a ete compile sans secrets.ini (envoi AtmoSud absent).")
+    print("[OTA]   Le publier couperait uSpot sur tous les capteurs AtmoSud qui se mettent a jour.")
+    print("[OTA]   Ajoutez secrets.ini a la racine du projet (cf. secrets.example.ini), puis recompilez.")
+    print("[OTA]   Publication volontaire sans AtmoSud : OTA_ALLOW_NO_ATMOSUD=1")
+    sys.exit(1)
+
+
 def upload_firmware(server, api_key, device, version, firmware_path):
+    """Envoie le firmware ; le serveur refuse (HTTP 409) une version non plus
+    récente que la publiée (git pull oublié ?) et, pour ModuleAir, un binaire
+    sans envoi AtmoSud. Forçage explicite : OTA_FORCE_VERSION=1."""
     """Upload firmware to OTA server"""
     import requests
 
@@ -55,7 +93,7 @@ def upload_firmware(server, api_key, device, version, firmware_path):
         response = requests.post(
             url,
             files={"firmware": ("firmware.bin", f, "application/octet-stream")},
-            data={"version": version, "device": device},
+            data=upload_flags(version, device),
             headers=headers,
         )
 
@@ -129,7 +167,11 @@ def main(firmware_override=None):
         print(f"[OTA] Error: Firmware not found at {firmware_path}")
         sys.exit(1)
 
-    upload_firmware(server, api_key, device, version, firmware_path)
+    check_atmosud_compiled_in(firmware_path)
+
+    if not upload_firmware(server, api_key, device, version, firmware_path):
+        # Build en echec visible : un refus du serveur ne doit pas passer pour un SUCCESS
+        sys.exit(1)
 
 
 # PlatformIO post-build hook
