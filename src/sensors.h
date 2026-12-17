@@ -35,6 +35,7 @@ struct SensorData {
   bool sfa40_ok;
   unsigned long lastReadTime;
   SensorPresence ccs_state;  // tri-état présence/chauffe du CCS811 (cf. enum SensorPresence)
+  bool pm1_ok;      // PM1 valide : false avec un SDS011 (PM2.5/PM10 seulement) même si pm_ok
 };
 
 void sensorsInit();
@@ -54,6 +55,10 @@ const SensorData& sensorsGetData();
 // NULL si aucun n'a encore répondu. La détection est automatique — c'est la
 // seule source de vérité sur le modèle branché, il n'y a aucun réglage.
 const char* sensorsGetCo2SensorName();
+
+// Nom du capteur PM détecté ("NextPM" / "SDS011"), ou NULL si aucun n'a encore
+// répondu. Même principe que le CO2 : détection automatique, aucun réglage.
+const char* sensorsGetPmSensorName();
 
 // true si le capteur CO2 qui répond actuellement est une SenseAir S8/S88.
 bool sensorsCo2DetectedIsS88();

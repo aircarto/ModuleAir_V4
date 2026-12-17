@@ -643,7 +643,8 @@ static void handleRootConnected() {
   // Particules fines
   chunk = "<div class='card'><h2>" + String(TR().card_pm) + "</h2>";
   if (d.pm_ok) {
-    chunk += "<div class='data-row'><span class='data-label'>PM1.0</span><span class='data-value'>" + String(d.pm1, 1) + " <span class='data-unit'>ug/m3</span></span></div>";
+    if (d.pm1_ok)
+      chunk += "<div class='data-row'><span class='data-label'>PM1.0</span><span class='data-value'>" + String(d.pm1, 1) + " <span class='data-unit'>ug/m3</span></span></div>";
     chunk += "<div class='data-row'><span class='data-label'>PM2.5</span><span class='data-value " + String(d.pm25 < 15 ? "good" : d.pm25 < 35 ? "warn" : "bad") + "'>" + String(d.pm25, 1) + " <span class='data-unit'>ug/m3</span></span></div>";
     chunk += "<div class='data-row'><span class='data-label'>PM10</span><span class='data-value " + String(d.pm10 < 45 ? "good" : d.pm10 < 80 ? "warn" : "bad") + "'>" + String(d.pm10, 1) + " <span class='data-unit'>ug/m3</span></span></div>";
   } else {
@@ -733,7 +734,7 @@ static void handleRootConnected() {
       return "ok";
     };
     chunk += "<div class='data-row'><span class='data-label'>" + String(TR().web_sensors) + "</span><span class='data-value'>";
-    chunk += "<span class='sensor-badge " + String(badgeClass(sc.npm_enabled,    d.pm_ok))    + "'>NextPM</span>";
+    chunk += "<span class='sensor-badge " + String(badgeClass(sc.npm_enabled,    d.pm_ok))    + "'>" + String(sensorsGetPmSensorName() ? sensorsGetPmSensorName() : "NextPM") + "</span>";
     chunk += "<span class='sensor-badge " + String(badgeClass(sc.mhz19_enabled,  d.co2_ok))   + "'>MH-Z19</span>";
     chunk += "<span class='sensor-badge " + String(badgeClass(sc.bme280_enabled, d.bme_ok))   + "'>BME280</span>";
     chunk += "<span class='sensor-badge " + String(ccsBadgeClass())   + "'>CCS811</span>";
@@ -1683,6 +1684,8 @@ static void handleApiConfig() {
     const char* det = sensorsGetCo2SensorName();
     jsonAddBoolField(json, "s88_read", sc.mhz19_enabled && sensorsCo2DetectedIsS88(), first);
     jsonAddStringField(json, "co2_sensor_detected", det ? det : "", first);
+    const char* pmDet = sensorsGetPmSensorName();
+    jsonAddStringField(json, "pm_sensor_detected", pmDet ? pmDet : "", first);
   }
   jsonAddBoolField(json, "ccs811_read", sc.ccs811_enabled, first);
   jsonAddBoolField(json, "sfa40_read", sc.sfa40_enabled, first);
@@ -1772,7 +1775,7 @@ static void handleDataJson() {
 
   bool first = true;
   if (d.pm_ok) {
-    addSensorValue(json, first, "NPM_P0", String(d.pm1, 1));
+    if (d.pm1_ok) addSensorValue(json, first, "NPM_P0", String(d.pm1, 1));
     addSensorValue(json, first, "NPM_P1", String(d.pm10, 1));
     addSensorValue(json, first, "NPM_P2", String(d.pm25, 1));
   }

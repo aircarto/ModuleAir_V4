@@ -119,7 +119,7 @@ static void atmosudSend(const SensorData& d) {
 
   // Particules fines (NextPM) — mêmes clés que Next-Gen
   if (d.pm_ok) {
-    add("NPM_P0", String(d.pm1, 2));   // PM1
+    if (d.pm1_ok) add("NPM_P0", String(d.pm1, 2));   // PM1 (absent avec un SDS011)
     add("NPM_P1", String(d.pm10, 2));  // PM10
     add("NPM_P2", String(d.pm25, 2));  // PM2.5
   }
@@ -210,10 +210,12 @@ SendResult dataSenderSend() {
   json += ",\"version_minor\":" + String(vMinor);
   json += ",\"version_patch\":" + String(vPatch);
 
-  // Particules fines (NextPM)
+  // Particules fines (NextPM, ou SDS011 : PM2.5/PM10 seulement, pas de PM1)
   if (d.pm_ok) {
-    json += ",\"ISO_68\":" + String(d.pm1, 1);
-    json += ",\"ISO_68_unit\":\"" + String(d.pm1, 1) + " ugm3\"";
+    if (d.pm1_ok) {
+      json += ",\"ISO_68\":" + String(d.pm1, 1);
+      json += ",\"ISO_68_unit\":\"" + String(d.pm1, 1) + " ugm3\"";
+    }
     json += ",\"ISO_39\":" + String(d.pm25, 1);
     json += ",\"ISO_39_unit\":\"" + String(d.pm25, 1) + " ugm3\"";
     json += ",\"ISO_24\":" + String(d.pm10, 1);

@@ -807,6 +807,8 @@ void displayUpdate() {
     } else if (tok == "pm1" || tok == "pm25" || tok == "pm10") {
       bool wanted = (tok == "pm1") ? scfg.pm1 : (tok == "pm25") ? scfg.pm25 : scfg.pm10;
       if (sensorCache.pm_ok) {
+        // SDS011 : pas de PM1 -> on saute cet écran au lieu d'afficher 0
+        if (tok == "pm1" && !sensorCache.pm1_ok) wanted = false;
         if (wanted) avail[count++] = (tok == "pm1") ? SCR_PM1 : (tok == "pm25") ? SCR_PM25 : SCR_PM10;
       } else if (!pmErrAdded && wanted && sensCfg.npm_enabled) {
         avail[count++] = SCR_PM_ERR;

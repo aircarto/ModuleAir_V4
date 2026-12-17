@@ -4,6 +4,28 @@ Toutes les modifications notables du firmware ModuleAir V4 sont documentées ici
 
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versioning [Semantic Versioning](https://semver.org/).
 
+## [0.7.5] - 2026-12-17
+
+### Ajouté
+
+- **Prise en charge du capteur de particules SDS011**, détecté automatiquement
+  sur le connecteur PM, comme le CO2 : le firmware interroge d'abord le NextPM
+  (Modbus, 115200 8E1) et, s'il reste muet, écoute un SDS011 (9600 8N1, trames
+  `AA C0`) pendant la fenêtre suivante. Sans réponse, retour au NextPM dans le
+  même cycle : un capteur NextPM se comporte exactement comme avant. Aucun
+  réglage, aucun env dédié, le binaire OTA universel gère les deux.
+  - À la détection, le SDS011 est passé en mode de rapport actif et en
+    fonctionnement continu (il peut avoir été laissé en mode « query » ou en
+    cycles de sommeil par un autre firmware).
+  - PM2.5 / PM10 = moyenne des trames échantillonnées toutes les 10 s sur la
+    fenêtre d'envoi (le NextPM, lui, fournit sa propre moyenne 1 min).
+  - Le SDS011 ne mesure pas le PM1 : nouveau champ `SensorData.pm1_ok`. Avec un
+    SDS011, `ISO_68` (AirCarto) et `NPM_P0` (AtmoSud, `/data.json`) ne sont pas
+    envoyés, et l'écran PM1 est sauté dans la rotation.
+  - `npm_status` vaut 0 quand le SDS011 mesure, 0xFF quand il est muet.
+  - Modèle détecté exposé dans `/config.json` (`pm_sensor_detected`) et sur le
+    badge capteur de la page d'état.
+
 ## [0.7.4] - 2026-10-05
 
 ### Sécurité

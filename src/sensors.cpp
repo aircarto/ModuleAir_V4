@@ -55,6 +55,8 @@ struct SensorAccum {
   double tvoc;
   double eco2;   uint16_t ccs_n;
   double hcho;   uint16_t sfa_n;
+  double pm25;
+  double pm10;   uint16_t sds_n;   // SDS011 uniquement (le NextPM moyenne lui-meme sur 1 min)
 };
 static SensorAccum accum;  // statique → initialisé à zéro au boot
 
@@ -217,6 +219,184 @@ static void readNextPM() {
     Logger.printf("  Hum (interne):  %.1f %%\n", hum_raw / 100.0);
 
   Logger.println();
+}
+
+// ── PM : NextPM ↔ SDS011 ────────────────────────────────────────────────────
+// Les deux capteurs se branchent sur le MÊME connecteur PM (UART1, broches
+// NEXTPM_RX/TX) mais ne parlent pas du tout pareil :
+//   - NextPM (Tera Sensor) : Modbus RTU, 115200 8E1, on l'interroge ; il fournit
+//     lui-même une moyenne glissante 1 min (lue une fois par envoi) + PM1.
+//   - SDS011 (Nova Fitness) : 9600 8N1, trames de 10 octets émises SEUL toutes
+//     les secondes en mode « actif » ; PM2.5 et PM10 uniquement, PAS de PM1.
+//
+// Détection automatique, sur le modèle du CO2, sans aucun réglage :
+//   PM_UNKNOWN  --(Modbus NextPM répond)------------> PM_NEXTPM
+//   PM_UNKNOWN  --(NextPM muet : UART -> 9600 8N1)---> PM_PROBE_SDS
+//   PM_PROBE_SDS --(trame SDS011 valide)-------------> PM_SDS011
+//   PM_PROBE_SDS --(fenêtre entière sans trame)------> UART -> 115200 8E1,
+//                                                     nouvel essai NextPM
+//   PM_NEXTPM / PM_SDS011 --(PM_REDETECT_AFTER fenêtres muettes)--> PM_UNKNOWN
+//
+// Un NextPM se comporte EXACTEMENT comme avant (même lecture, au même moment) :
+// on n'essaie le SDS011 qu'après un échec Modbus, et si aucune trame SDS011 ne
+// vient, on revient au NextPM dans le même sensorsFinalize().
+//
+// Changer de vitesse/parité = re-begin() sur l'UART déjà ouvert (supporté par
+// arduino-esp32 2.x, qui reconfigure le driver en place). Toujours PAS de end().
+enum PmSensor { PM_UNKNOWN, PM_NEXTPM, PM_PROBE_SDS, PM_SDS011 };
+static PmSensor pmSensor = PM_UNKNOWN;
+static uint8_t pmFailStreak = 0;
+static const uint8_t PM_REDETECT_AFTER = 3;  // fenêtres d'envoi muettes avant re-détection
+static bool pmUartSds = false;               // config UART courante : false = NextPM, true = SDS011
+
+#define SDS011_BAUD   9600
+#define SDS011_PM_MAX 999.9f   // plage datasheet SDS011 : 0-999.9 µg/m³
+
+static const char* pmSensorName(PmSensor s) {
+  switch (s) {
+    case PM_NEXTPM: return "NextPM";
+    case PM_SDS011: return "SDS011";
+    default:        return "?";
+  }
+}
+
+static void pmUartSetSds(bool sds) {
+  if (sds == pmUartSds) return;
+  if (sds) {
+    nextpmSerial.begin(SDS011_BAUD, SERIAL_8N1, NEXTPM_RX, NEXTPM_TX);
+  } else {
+    nextpmSerial.begin(NEXTPM_BAUD, SERIAL_8E1, NEXTPM_RX, NEXTPM_TX);
+    nextpm.begin(NEXTPM_ADDR, nextpmSerial);
+  }
+  delay(20);
+  while (nextpmSerial.available()) nextpmSerial.read();
+  pmUartSds = sds;
+}
+
+// Commande SDS011 (19 octets) : AA B4 <13 octets data> FF FF <checksum> AB.
+// Checksum = somme des octets data + device id (octets 2 à 16), modulo 256.
+static void sdsSendCmd(uint8_t d1, uint8_t d2, uint8_t d3) {
+  uint8_t cmd[19] = { 0xAA, 0xB4, d1, d2, d3, 0,0,0,0,0,0,0,0,0,0, 0xFF, 0xFF, 0, 0xAB };
+  uint8_t cs = 0;
+  for (int i = 2; i <= 16; i++) cs += cmd[i];
+  cmd[17] = cs;
+  nextpmSerial.write(cmd, sizeof(cmd));
+  nextpmSerial.flush();
+  delay(30);
+}
+
+// Met le SDS011 dans l'état attendu, quel que soit le firmware qui l'a piloté
+// avant (sensor.community le laisse en mode « query » + cycles de sommeil) :
+// réveil, mode de rapport ACTIF, période de travail CONTINUE. Les deux derniers
+// réglages sont mémorisés par le capteur. Les réponses (trames AA C5) sont
+// ignorées par le parseur, qui n'accepte que les trames de mesure AA C0.
+static void sdsConfigure() {
+  sdsSendCmd(0x06, 0x01, 0x01);  // set sleep/work : work
+  sdsSendCmd(0x02, 0x01, 0x00);  // set reporting mode : active
+  sdsSendCmd(0x08, 0x01, 0x00);  // set working period : continuous
+}
+
+// Dépile tout ce que l'UART a reçu et garde la DERNIÈRE trame de mesure valide.
+// Non bloquant : à 1 trame/s (10 octets) et un appel toutes les 10 s, le
+// buffer RX (256 octets) ne déborde pas ; s'il déborde, on se resynchronise
+// sur l'en-tête AA C0. La trame partielle est conservée d'un appel à l'autre.
+//   trame : AA C0 PM25L PM25H PM10L PM10H ID1 ID2 CS AB  (valeurs en 0.1 µg/m³)
+static uint8_t sdsFrame[10];
+static uint8_t sdsLen = 0;
+
+static bool sdsPoll(float* pm25, float* pm10) {
+  bool got = false;
+  while (nextpmSerial.available()) {
+    uint8_t b = (uint8_t)nextpmSerial.read();
+    if (sdsLen == 0 && b != 0xAA) continue;
+    if (sdsLen == 1 && b != 0xC0) { sdsLen = (b == 0xAA) ? 1 : 0; continue; }
+    sdsFrame[sdsLen++] = b;
+    if (sdsLen < sizeof(sdsFrame)) continue;
+    sdsLen = 0;
+    if (sdsFrame[9] != 0xAB) continue;
+    uint8_t cs = 0;
+    for (int i = 2; i <= 7; i++) cs += sdsFrame[i];
+    if (cs != sdsFrame[8]) continue;
+    *pm25 = (uint16_t)(sdsFrame[2] | (sdsFrame[3] << 8)) / 10.0f;
+    *pm10 = (uint16_t)(sdsFrame[4] | (sdsFrame[5] << 8)) / 10.0f;
+    got = true;
+  }
+  return got;
+}
+
+// Échantillon SDS011 (appelé à chaque sensorsSample, et une dernière fois au
+// finalize) : accumule la dernière trame valide. Une trame bien formée suffit à
+// identifier le capteur, même si sa valeur est hors plage.
+static void sdsSample() {
+  float pm25, pm10;
+  if (!sdsPoll(&pm25, &pm10)) return;
+  if (pmSensor == PM_PROBE_SDS) {
+    pmSensor = PM_SDS011;
+    pmFailStreak = 0;
+    Logger.println("[PM] Capteur PM detecte: SDS011 (PM2.5/PM10, pas de PM1)");
+  }
+  if (pm25 > SDS011_PM_MAX || pm10 > SDS011_PM_MAX) {
+    Logger.printf("[SDS011] Valeurs aberrantes: PM2.5=%.1f PM10=%.1f — rejetees\n", pm25, pm10);
+    return;
+  }
+  accum.pm25 += pm25;
+  accum.pm10 += pm10;
+  accum.sds_n++;
+  Logger.printf("[SDS011] PM2.5: %.1f ug/m3  PM10: %.1f ug/m3\n", pm25, pm10);
+}
+
+// Lecture PM de fin de fenêtre. Écrit data.pm* / pm_ok / pm1_ok / npmStatus.
+static void readPM() {
+  // 1) Fenêtre écoulée en mode SDS011 (ou en sonde SDS011)
+  if (pmSensor == PM_SDS011 || pmSensor == PM_PROBE_SDS) {
+    sdsSample();   // trames arrivées depuis le dernier échantillon
+    if (accum.sds_n > 0) {
+      data.pm25 = accum.pm25 / accum.sds_n;
+      data.pm10 = accum.pm10 / accum.sds_n;
+      data.pm1 = 0;
+      data.pm_ok = true;
+      data.pm1_ok = false;          // le SDS011 ne mesure pas le PM1
+      data.npmStatus = 0x00;        // nominal (registre NextPM sans objet)
+      pmFailStreak = 0;
+      Logger.printf("[SDS011] Moyenne fenetre (%u ech.): PM2.5=%.1f PM10=%.1f ug/m3\n\n",
+                    (unsigned)accum.sds_n, data.pm25, data.pm10);
+      return;
+    }
+    data.pm_ok = false;
+    data.pm1_ok = false;
+    data.npmStatus = 0xFF;
+    if (pmSensor == PM_SDS011 && ++pmFailStreak < PM_REDETECT_AFTER) {
+      Logger.printf("[SDS011] Aucune trame sur la fenetre (x%u)\n\n", pmFailStreak);
+      return;
+    }
+    if (pmSensor == PM_SDS011)
+      Logger.printf("[SDS011] muet x%u — re-detection\n", pmFailStreak);
+    // Sonde SDS011 sans réponse (ou SDS011 perdu) : retour au NextPM, essai immédiat.
+    pmSensor = PM_UNKNOWN;
+    pmFailStreak = 0;
+    pmUartSetSds(false);
+  }
+
+  // 2) NextPM (connu ou à détecter)
+  readNextPM();
+  data.pm1_ok = data.pm_ok;
+  bool npmResponded = (data.npmStatus != 0xFF);
+  if (npmResponded) {
+    if (pmSensor != PM_NEXTPM) Logger.println("[PM] Capteur PM detecte: NextPM\n");
+    pmSensor = PM_NEXTPM;
+    pmFailStreak = 0;
+    return;
+  }
+  if (pmSensor == PM_NEXTPM && ++pmFailStreak < PM_REDETECT_AFTER) return;
+
+  // 3) Rien sur le Modbus : on écoute un éventuel SDS011 pendant la fenêtre suivante.
+  if (pmSensor == PM_NEXTPM) Logger.printf("[NextPM] muet x%u — re-detection\n", pmFailStreak);
+  Logger.println("[PM] NextPM muet — essai SDS011 (9600 8N1) sur la fenetre suivante\n");
+  pmUartSetSds(true);
+  sdsLen = 0;
+  sdsConfigure();
+  pmSensor = PM_PROBE_SDS;
+  pmFailStreak = 0;
 }
 
 // ── CO2 : MH-Z19 ↔ SenseAir S8/S88 ─────────────────────────────────────────
@@ -805,10 +985,14 @@ void sensorsInit() {
 // library to the stream (calling begin() again is free — both libs just
 // store a Stream* — but it resets any internal state machine).
 static void rearmNpmUart() {
+  pmUartSetSds(false);
   while (nextpmSerial.available()) nextpmSerial.read();
   delay(80);
   nextpm.begin(NEXTPM_ADDR, nextpmSerial);
-  Logger.println("[NextPM] Re-enabled at runtime");
+  pmSensor = PM_UNKNOWN;     // repart d'une détection vierge (NextPM puis SDS011)
+  pmFailStreak = 0;
+  accum.pm25 = 0; accum.pm10 = 0; accum.sds_n = 0;
+  Logger.println("[PM] Re-enabled at runtime");
 }
 
 static void rearmMhzUart() {
@@ -832,6 +1016,13 @@ static void rearmMhzUart() {
 // BME280 (data.bme_ok) pour la compensation environnementale.
 void sensorsSample() {
   const SensorSettings& cfg = settingsGetSensors();
+
+  // SDS011 : échantillonné comme un capteur "spot" (le NextPM, lui, est lu au
+  // finalize). Rien à faire tant que le port est en mode NextPM.
+  if (cfg.npm_enabled && prevNpmEnabled &&
+      (pmSensor == PM_SDS011 || pmSensor == PM_PROBE_SDS)) {
+    sdsSample();
+  }
 
   if (cfg.mhz19_enabled) {
     if (!prevMhzEnabled) rearmMhzUart();
@@ -865,7 +1056,7 @@ void sensorsSample() {
   }
 }
 
-// Lit les PM (registre 1 min du NextPM), calcule la moyenne des échantillons
+// Lit les PM (registre 1 min du NextPM, ou moyenne des trames SDS011), calcule la moyenne des échantillons
 // "spot" accumulés depuis le dernier envoi, publie le snapshot dans `published`
 // puis remet les accumulateurs à zéro. Appelé à chaque DATA_SEND_INTERVAL.
 //
@@ -879,9 +1070,10 @@ void sensorsFinalize() {
   // ── PM : lecture unique du NextPM (registre _1MIN = moyenne capteur) ──
   if (cfg.npm_enabled) {
     if (!prevNpmEnabled) rearmNpmUart();
-    readNextPM();
+    readPM();
   } else {
     data.pm_ok = false;
+    data.pm1_ok = false;
   }
   prevNpmEnabled = cfg.npm_enabled;
 
@@ -891,6 +1083,7 @@ void sensorsFinalize() {
   published.pm10      = data.pm10;
   published.npmStatus = data.npmStatus;
   published.pm_ok     = data.pm_ok;
+  published.pm1_ok    = data.pm1_ok;
 
   // ── CO2 (MH-Z19) ──
   if (accum.co2_n > 0) {
@@ -944,6 +1137,10 @@ void sensorsFinalize() {
 // Quel capteur CO2 répond RÉELLEMENT en ce moment (résultat de détection, pas
 // le réglage). Renvoie NULL tant que rien n'a répondu — l'UI web s'en sert pour
 // afficher ce que le mode "Auto" a effectivement trouvé.
+const char* sensorsGetPmSensorName() {
+  return (pmSensor == PM_NEXTPM || pmSensor == PM_SDS011) ? pmSensorName(pmSensor) : NULL;
+}
+
 const char* sensorsGetCo2SensorName() {
   return co2Sensor == CO2_UNKNOWN ? NULL : co2SensorName(co2Sensor);
 }
