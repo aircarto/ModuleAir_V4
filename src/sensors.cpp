@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <Preferences.h>
 #include <Wire.h>
 #include <ModbusMaster.h>
 #include <MHZ19.h>
@@ -249,6 +250,25 @@ static uint8_t pmFailStreak = 0;
 static const uint8_t PM_REDETECT_AFTER = 3;  // fenêtres d'envoi muettes avant re-détection
 static bool pmUartSds = false;               // config UART courante : false = NextPM, true = SDS011
 
+// Dernier capteur PM détecté, mémorisé en NVS (namespace "pmsensor", clé
+// "type") pour qu'un SDS011 soit lu DÈS LE 1ER CYCLE après un redémarrage, au
+// lieu de perdre ~1 min à essayer le NextPM (écran « PM ERR » au boot). Seul un
+// SDS011 réellement détecté est mémorisé : une carte NextPM n'écrit rien tant
+// qu'elle n'a jamais vu de SDS011, et démarre donc exactement comme avant.
+// La NVS survit à l'OTA ; on n'écrit qu'au CHANGEMENT de modèle (usure flash).
+#define PM_NVS_NONE   0
+#define PM_NVS_SDS011 2
+static uint8_t pmNvsType = PM_NVS_NONE;
+
+static void pmNvsStore(uint8_t type) {
+  if (type == pmNvsType) return;
+  Preferences prefs;
+  prefs.begin("pmsensor", false);
+  prefs.putUChar("type", type);
+  prefs.end();
+  pmNvsType = type;
+}
+
 #define SDS011_BAUD   9600
 #define SDS011_PM_MAX 999.9f   // plage datasheet SDS011 : 0-999.9 µg/m³
 
@@ -334,6 +354,7 @@ static void sdsSample() {
     pmSensor = PM_SDS011;
     pmFailStreak = 0;
     Logger.println("[PM] Capteur PM detecte: SDS011 (PM2.5/PM10, pas de PM1)");
+    pmNvsStore(PM_NVS_SDS011);
   }
   if (pm25 > SDS011_PM_MAX || pm10 > SDS011_PM_MAX) {
     Logger.printf("[SDS011] Valeurs aberrantes: PM2.5=%.1f PM10=%.1f — rejetees\n", pm25, pm10);
@@ -383,6 +404,7 @@ static void readPM() {
   bool npmResponded = (data.npmStatus != 0xFF);
   if (npmResponded) {
     if (pmSensor != PM_NEXTPM) Logger.println("[PM] Capteur PM detecte: NextPM\n");
+    pmNvsStore(PM_NVS_NONE);   // SDS011 remplacé par un NextPM : on oublie le SDS011
     pmSensor = PM_NEXTPM;
     pmFailStreak = 0;
     return;
@@ -909,6 +931,24 @@ void sensorsInit() {
   Logger.println(cfg.npm_enabled ? "NextPM init OK (Modbus RTU)"
                                  : "NextPM init OK (Modbus RTU, disabled — toggle in UI to enable)");
   prevNpmEnabled = cfg.npm_enabled;
+
+  // Capteur PM mémorisé : un SDS011 vu au boot précédent est écouté d'emblée.
+  // On part en PM_PROBE_SDS (et non PM_SDS011) : si aucune trame n'arrive sur
+  // la 1re fenêtre, readPM() revient au NextPM dans le même cycle, comme pour
+  // une détection normale.
+  {
+    Preferences prefs;
+    prefs.begin("pmsensor", true);
+    pmNvsType = prefs.getUChar("type", PM_NVS_NONE);
+    prefs.end();
+  }
+  if (cfg.npm_enabled && pmNvsType == PM_NVS_SDS011) {
+    pmUartSetSds(true);
+    sdsLen = 0;
+    sdsConfigure();
+    pmSensor = PM_PROBE_SDS;
+    Logger.println("PM: SDS011 memorise — ecoute directe (NextPM en repli)");
+  }
 
   // UART CO2 partagé MH-Z19 / SenseAir S8-S88. autoCalibration(false) ne
   // concerne QUE le MH-Z19 (commande propriétaire 0x79) : la SenseAir garde son

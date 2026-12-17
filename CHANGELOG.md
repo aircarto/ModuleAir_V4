@@ -4,6 +4,21 @@ Toutes les modifications notables du firmware ModuleAir V4 sont documentées ici
 
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versioning [Semantic Versioning](https://semver.org/).
 
+## [0.7.6] - 2026-12-17
+
+### Modifié
+
+- **Un SDS011 est lu dès le démarrage.** Le dernier capteur PM détecté est
+  mémorisé en NVS (namespace `pmsensor`, clé `type`) : après un redémarrage, un
+  module à SDS011 l'écoute directement au lieu d'essayer d'abord le NextPM. Les
+  PM s'affichent dès la 1re publication (~15 s) au lieu de ~75 s, sans écran
+  « PM ERR » au boot.
+  - Seul un SDS011 détecté est mémorisé ; une carte NextPM n'écrit rien et
+    démarre exactement comme avant. Si un NextPM remplace le SDS011, il est
+    reconnu (retour au NextPM dans le même cycle si le SDS011 ne répond pas) et
+    la mémoire est effacée.
+  - Écriture NVS uniquement au changement de modèle.
+
 ## [0.7.5] - 2026-12-17
 
 ### Ajouté
